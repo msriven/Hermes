@@ -44,15 +44,7 @@ public class AsyncProgressCommand<TProgress> : AsyncCommandBase
     }
 
     /// <summary>Last reported value (default at the start of each run). Bindable.</summary>
-    public TProgress? Progress
-    {
-        get => _progress;
-        private set
-        {
-            _progress = value;
-            OnPropertyChanged();
-        }
-    }
+    public TProgress? Progress => _progress;
 
     /// <summary>Raised for every reported value.</summary>
     public event EventHandler<TProgress>? ProgressChanged;
@@ -61,14 +53,26 @@ public class AsyncProgressCommand<TProgress> : AsyncCommandBase
     {
         if (!CanExecute()) return;
 
-        Progress = default;
-        var reporter = new OrderedProgress<TProgress>(value =>
+        bool firstAttempt = true;
+        await RunTrackedAsync(null, (ct, version) =>
         {
-            Progress = value;
-            ProgressChanged?.Invoke(this, value);
-        });
+            if (firstAttempt)
+            {
+                firstAttempt = false;
+                if (TryPublish(ct, version, () => _progress = default))
+                    OnPropertyChanged(nameof(Progress));
+            }
 
-        await RunAsync(null, ct => _executeMethod(reporter, ct), null, externalToken);
+            var reporter = new OrderedProgress<TProgress>(value =>
+            {
+                if (TryPublish(ct, version, () => _progress = value))
+                {
+                    OnPropertyChanged(nameof(Progress));
+                    ProgressChanged?.Invoke(this, value);
+                }
+            });
+            return _executeMethod(reporter, ct);
+        }, null, externalToken);
     }
 
     public bool CanExecute() => CanRunNow(_canExecuteMethod());
@@ -117,15 +121,7 @@ public class AsyncProgressCommand<TParam, TProgress> : AsyncCommandBase
         _canExecuteMethod = canExecuteMethod ?? throw new ArgumentNullException(nameof(canExecuteMethod));
     }
 
-    public TProgress? Progress
-    {
-        get => _progress;
-        private set
-        {
-            _progress = value;
-            OnPropertyChanged();
-        }
-    }
+    public TProgress? Progress => _progress;
 
     public event EventHandler<TProgress>? ProgressChanged;
 
@@ -133,14 +129,26 @@ public class AsyncProgressCommand<TParam, TProgress> : AsyncCommandBase
     {
         if (!CanExecute(parameter)) return;
 
-        Progress = default;
-        var reporter = new OrderedProgress<TProgress>(value =>
+        bool firstAttempt = true;
+        await RunTrackedAsync(null, (ct, version) =>
         {
-            Progress = value;
-            ProgressChanged?.Invoke(this, value);
-        });
+            if (firstAttempt)
+            {
+                firstAttempt = false;
+                if (TryPublish(ct, version, () => _progress = default))
+                    OnPropertyChanged(nameof(Progress));
+            }
 
-        await RunAsync(null, ct => _executeMethod(parameter, reporter, ct), null, externalToken);
+            var reporter = new OrderedProgress<TProgress>(value =>
+            {
+                if (TryPublish(ct, version, () => _progress = value))
+                {
+                    OnPropertyChanged(nameof(Progress));
+                    ProgressChanged?.Invoke(this, value);
+                }
+            });
+            return _executeMethod(parameter, reporter, ct);
+        }, null, externalToken);
     }
 
     public bool CanExecute(TParam parameter) => CanRunNow(_canExecuteMethod(parameter));

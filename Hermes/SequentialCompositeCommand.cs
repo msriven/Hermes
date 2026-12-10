@@ -98,14 +98,7 @@ public class SequentialCompositeCommand : DelegateCommandBase
     }
 
     protected override bool CanExecute(object? parameter)
-    {
-        var snapshot = _commands.Snapshot();
-        if (snapshot.Count == 0) return false;
-
-        return _stopOnFailure
-            ? snapshot.All(c => c.CanExecute(parameter))
-            : snapshot.Any(c => c.CanExecute(parameter));
-    }
+        => _commands.CanExecute(parameter, requireAll: _stopOnFailure);
 
     /// <summary>Sets a per-command error handler.</summary>
     public SequentialCompositeCommand OnError(Action<ICommand, Exception> errorHandler)

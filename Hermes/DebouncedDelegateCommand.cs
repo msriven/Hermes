@@ -1,5 +1,4 @@
-﻿using System.Diagnostics;
-
+﻿
 namespace Hermes;
 
 /*
@@ -14,77 +13,79 @@ namespace Hermes;
             async (q, ct) => await SearchAsync(q, ct),
             TimeSpan.FromMilliseconds(300))
         .WithConcurrency(ConcurrencyMode.CancelPrevious);
+
+    // With a CanExecute condition
+    SearchCommand = new DebouncedAsyncDelegateCommand<string>(
+        (q, ct) => SearchAsync(q, ct),
+        q => !string.IsNullOrWhiteSpace(q),
+        TimeSpan.FromMilliseconds(300));
  */
 
 /// <summary>
-/// Shared debounce logic. <see cref="WaitAsync"/> returns true only for the LAST call of a burst.
+/// Shared debounce logic. <see cref="Schedule"/> completes successfully only for the LAST call of a burst.
 /// With <c>maxWait</c> a burst can't postpone execution longer than maxWait since its first call.
 /// </summary>
 internal sealed class Debouncer : IDisposable
 {
+    private readonly InvocationTimer _timer;
     private readonly TimeSpan _interval;
     private readonly TimeSpan? _maxWait;
-    private readonly object _lock = new();
-    private CancellationTokenSource? _cts;
     private long? _firstTimestamp;
+    private long _latestVersion;
+    private long _scheduleVersion;
 
-    public Debouncer(TimeSpan interval, TimeSpan? maxWait)
+    public Debouncer(TimeSpan interval, TimeSpan? maxWait, TimeProvider? timeProvider = null)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(interval, TimeSpan.Zero);
+        if (maxWait.HasValue)
+            ArgumentOutOfRangeException.ThrowIfLessThan(maxWait.Value, TimeSpan.Zero);
         _interval = interval;
         _maxWait = maxWait;
+        _timer = new InvocationTimer(timeProvider ?? TimeProvider.System, OnElapsed, OnElapsed);
     }
 
-    public async Task<bool> WaitAsync()
+    public Ticket Schedule(CancellationToken token = default, long? latestVersion = null)
     {
-        CancellationToken token;
-        TimeSpan delay;
-        lock (_lock)
+        lock (_timer.Sync)
         {
-            _cts?.Cancel();
-            _cts?.Dispose();
-            _cts = new CancellationTokenSource();
-            token = _cts.Token;
+            if (_timer.IsDisposed || token.IsCancellationRequested || latestVersion < _latestVersion)
+                return new Ticket(Task.FromResult(false), _scheduleVersion);
+            if (latestVersion.HasValue)
+                _latestVersion = latestVersion.Value;
 
-            _firstTimestamp ??= Stopwatch.GetTimestamp();
-            delay = _interval;
-            if (_maxWait.HasValue)
+            _firstTimestamp ??= _timer.Time.GetTimestamp();
+            var delay = _interval;
+            if (_maxWait is { } limit)
             {
-                var remaining = _maxWait.Value - Stopwatch.GetElapsedTime(_firstTimestamp.Value);
-                if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
-                if (remaining < delay) delay = remaining;
+                var remaining = limit - _timer.Time.GetElapsedTime(_firstTimestamp.Value);
+                if (remaining < delay)
+                    delay = remaining;
             }
-        }
-
-        try
-        {
-            await Task.Delay(delay, token);
-        }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
-
-        lock (_lock)
-        {
-            if (token.IsCancellationRequested) return false;
-            _firstTimestamp = null;
-            return true;
+            return new Ticket(_timer.Schedule(delay, token), ++_scheduleVersion);
         }
     }
 
-    /// <summary>Cancels the pending call (if any) and resets the maxWait window.</summary>
+    public bool IsCurrent(Ticket ticket)
+    {
+        lock (_timer.Sync)
+            return !_timer.IsDisposed && ticket.Version == _scheduleVersion;
+    }
+
+    private void OnElapsed() => _firstTimestamp = null;
+
     public void Cancel()
     {
-        lock (_lock)
+        lock (_timer.Sync)
         {
-            _cts?.Cancel();
-            _cts?.Dispose();
-            _cts = null;
             _firstTimestamp = null;
+            _scheduleVersion++;
+            _timer.Cancel();
         }
     }
 
-    public void Dispose() => Cancel();
+    public void Dispose() => _timer.Dispose();
+
+    internal readonly record struct Ticket(Task<bool> Ready, long Version);
 }
 
 /// <summary>
@@ -112,7 +113,8 @@ public class DebouncedDelegateCommand : DelegateCommand
 
     protected override async void Execute(object? parameter)
     {
-        if (await _debouncer.WaitAsync() && !IsDisposed && CanExecute(parameter))
+        var ticket = _debouncer.Schedule();
+        if (await ticket.Ready && _debouncer.IsCurrent(ticket) && !IsDisposed && CanExecute(parameter))
             base.Execute(parameter);
     }
 
@@ -147,7 +149,8 @@ public class DebouncedDelegateCommand<T> : DelegateCommand<T>
 
     protected override async void Execute(object? parameter)
     {
-        if (await _debouncer.WaitAsync() && !IsDisposed && CanExecute(parameter))
+        var ticket = _debouncer.Schedule();
+        if (await ticket.Ready && _debouncer.IsCurrent(ticket) && !IsDisposed && CanExecute(parameter))
             base.Execute(parameter);
     }
 
@@ -181,13 +184,41 @@ public class DebouncedAsyncDelegateCommand : AsyncDelegateCommand
         _debouncer = new Debouncer(debounceInterval, maxWait);
     }
 
+    public DebouncedAsyncDelegateCommand(Func<Task> executeMethod, Func<bool> canExecuteMethod, TimeSpan debounceInterval, TimeSpan? maxWait = null)
+        : base(executeMethod, canExecuteMethod)
+    {
+        _debouncer = new Debouncer(debounceInterval, maxWait);
+    }
+
+    public DebouncedAsyncDelegateCommand(Func<CancellationToken, Task> executeMethod, Func<bool> canExecuteMethod, TimeSpan debounceInterval, TimeSpan? maxWait = null)
+        : base(executeMethod, canExecuteMethod)
+    {
+        _debouncer = new Debouncer(debounceInterval, maxWait);
+    }
+
     public void CancelPending() => _debouncer.Cancel();
 
-    protected override async void Execute(object? parameter)
+    /// <summary>Waits for the debounce window and the resulting execution. Superseded calls complete without executing.</summary>
+    public async Task ScheduleAsync(CancellationToken cancellationToken = default)
     {
-        if (await _debouncer.WaitAsync() && !IsDisposed && CanExecute(parameter))
-            await ExecuteAsync();
+        if (cancellationToken.IsCancellationRequested)
+            return;
+        var version = await ReserveLatestExecutionAsync();
+        var ticket = _debouncer.Schedule(cancellationToken, version);
+        if (await ticket.Ready && _debouncer.IsCurrent(ticket))
+            await ExecuteImmediateAsync(cancellationToken, version);
     }
+
+    public override void Cancel()
+    {
+        CancelPending();
+        base.Cancel();
+    }
+
+    protected override async void Execute(object? parameter) => await ScheduleAsync();
+
+    protected override Task ExecuteUntypedAsync(object? parameter, CancellationToken cancellationToken)
+        => ScheduleAsync(cancellationToken);
 
     protected override void Dispose(bool disposing)
     {
@@ -216,13 +247,45 @@ public class DebouncedAsyncDelegateCommand<T> : AsyncDelegateCommand<T>
         _debouncer = new Debouncer(debounceInterval, maxWait);
     }
 
+    public DebouncedAsyncDelegateCommand(Func<T, Task> executeMethod, Func<T, bool> canExecuteMethod, TimeSpan debounceInterval, TimeSpan? maxWait = null)
+        : base(executeMethod, canExecuteMethod)
+    {
+        _debouncer = new Debouncer(debounceInterval, maxWait);
+    }
+
+    public DebouncedAsyncDelegateCommand(Func<T, CancellationToken, Task> executeMethod, Func<T, bool> canExecuteMethod, TimeSpan debounceInterval, TimeSpan? maxWait = null)
+        : base(executeMethod, canExecuteMethod)
+    {
+        _debouncer = new Debouncer(debounceInterval, maxWait);
+    }
+
     public void CancelPending() => _debouncer.Cancel();
+
+    /// <summary>Waits for the debounce window and the resulting execution. Superseded calls complete without executing.</summary>
+    public async Task ScheduleAsync(T parameter, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return;
+        var version = await ReserveLatestExecutionAsync();
+        var ticket = _debouncer.Schedule(cancellationToken, version);
+        if (await ticket.Ready && _debouncer.IsCurrent(ticket))
+            await ExecuteImmediateAsync(parameter, cancellationToken, version);
+    }
+
+    public override void Cancel()
+    {
+        CancelPending();
+        base.Cancel();
+    }
 
     protected override async void Execute(object? parameter)
     {
-        if (await _debouncer.WaitAsync() && !IsDisposed && CanExecute(parameter))
-            await ExecuteAsync(CommandParameter.Cast<T>(parameter));
+        if (CommandParameter.TryCast<T>(parameter, out var typed))
+            await ScheduleAsync(typed);
     }
+
+    protected override Task ExecuteUntypedAsync(object? parameter, CancellationToken cancellationToken)
+        => ScheduleAsync(CommandParameter.Cast<T>(parameter), cancellationToken);
 
     protected override void Dispose(bool disposing)
     {

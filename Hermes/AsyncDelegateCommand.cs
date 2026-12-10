@@ -61,10 +61,12 @@ public class AsyncDelegateCommand : AsyncCommandBase
     /// <summary>
     /// Executes the command and returns a task that completes when it finishes.
     /// </summary>
-    public async Task ExecuteAsync(CancellationToken externalToken = default)
+    public Task ExecuteAsync(CancellationToken externalToken = default) => ExecuteImmediateAsync(externalToken);
+
+    private protected async Task ExecuteImmediateAsync(CancellationToken externalToken, long? latestVersion = null)
     {
         if (!CanExecute()) return;
-        await RunAsync(_beforeExecute, _executeMethod, _afterExecute, externalToken);
+        await RunTrackedAsync(_beforeExecute, (ct, _) => _executeMethod(ct), _afterExecute, externalToken, latestVersion);
     }
 
     /// <summary>Not executing (in DisableWhileRunning mode) and the condition is met.</summary>
@@ -133,14 +135,16 @@ public class AsyncDelegateCommand<T> : AsyncCommandBase
         _canExecuteMethod = canExecuteMethod ?? throw new ArgumentNullException(nameof(canExecuteMethod));
     }
 
-    public async Task ExecuteAsync(T parameter, CancellationToken externalToken = default)
+    public Task ExecuteAsync(T parameter, CancellationToken externalToken = default) => ExecuteImmediateAsync(parameter, externalToken);
+
+    private protected async Task ExecuteImmediateAsync(T parameter, CancellationToken externalToken, long? latestVersion = null)
     {
         if (!CanExecute(parameter)) return;
 
         Func<Task>? before = _beforeExecute is null ? null : () => _beforeExecute(parameter);
         Func<Task>? after = _afterExecute is null ? null : () => _afterExecute(parameter);
 
-        await RunAsync(before, ct => _executeMethod(parameter, ct), after, externalToken);
+        await RunTrackedAsync(before, (ct, _) => _executeMethod(parameter, ct), after, externalToken, latestVersion);
     }
 
     public bool CanExecute(T parameter) => CanRunNow(_canExecuteMethod(parameter));

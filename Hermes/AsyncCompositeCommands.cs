@@ -125,15 +125,7 @@ public class AsyncSequentialCommand : AsyncCommandBase
     }
 
     protected override bool CanExecute(object? parameter)
-    {
-        var snapshot = _commands.Snapshot();
-        if (snapshot.Count == 0) return false;
-
-        bool childrenOk = _stopOnFailure
-            ? snapshot.All(c => c.CanExecute(parameter))
-            : snapshot.Any(c => c.CanExecute(parameter));
-        return CanRunNow(childrenOk);
-    }
+        => CanRunNow(_commands.CanExecute(parameter, requireAll: _stopOnFailure));
 
     protected override async void Execute(object? parameter) => await ExecuteAsync(parameter);
 
@@ -155,14 +147,14 @@ public class AsyncSequentialCommand : AsyncCommandBase
 public class AsyncParallelCommand : AsyncCommandBase
 {
     private readonly CommandCollection _commands;
-    private readonly CanExecuteMode _mode;
+    private readonly CanExecuteMode _canExecuteMode;
     private readonly int _maxDegreeOfParallelism;
 
     /// <param name="mode">How children's CanExecute is combined.</param>
     /// <param name="maxDegreeOfParallelism">0 or less = unlimited.</param>
     public AsyncParallelCommand(CanExecuteMode mode = CanExecuteMode.Any, int maxDegreeOfParallelism = 0)
     {
-        _mode = mode;
+        _canExecuteMode = mode;
         _maxDegreeOfParallelism = maxDegreeOfParallelism;
         _commands = new CommandCollection(OnCanExecuteChanged);
     }
@@ -193,15 +185,13 @@ public class AsyncParallelCommand : AsyncCommandBase
 
     private async Task RunAllAsync(object? parameter, CancellationToken token)
     {
+        var commands = _commands.Snapshot().Where(command => command.CanExecute(parameter)).ToArray();
         SemaphoreSlim? limiter = _maxDegreeOfParallelism > 0 ? new SemaphoreSlim(_maxDegreeOfParallelism) : null;
         try
         {
-            var tasks = new List<Task>();
-            foreach (var command in _commands.Snapshot())
-            {
-                if (!command.CanExecute(parameter)) continue;
-                tasks.Add(RunOneAsync(command, parameter, limiter, token));
-            }
+            var tasks = new Task[commands.Length];
+            for (int i = 0; i < commands.Length; i++)
+                tasks[i] = RunOneAsync(commands[i], parameter, limiter, token);
 
             var all = Task.WhenAll(tasks);
             try
@@ -228,6 +218,7 @@ public class AsyncParallelCommand : AsyncCommandBase
             await limiter.WaitAsync(token);
         try
         {
+            token.ThrowIfCancellationRequested();
             await AsyncStep.RunAsync(command, parameter, token);
         }
         finally
@@ -237,15 +228,7 @@ public class AsyncParallelCommand : AsyncCommandBase
     }
 
     protected override bool CanExecute(object? parameter)
-    {
-        var snapshot = _commands.Snapshot();
-        if (snapshot.Count == 0) return false;
-
-        bool childrenOk = _mode == CanExecuteMode.All
-            ? snapshot.All(c => c.CanExecute(parameter))
-            : snapshot.Any(c => c.CanExecute(parameter));
-        return CanRunNow(childrenOk);
-    }
+        => CanRunNow(_commands.CanExecute(parameter, requireAll: _canExecuteMode == CanExecuteMode.All));
 
     protected override async void Execute(object? parameter) => await ExecuteAsync(parameter);
 

@@ -18,7 +18,10 @@ public enum ConcurrencyMode
     Queue,
 
     /// <summary>Every invocation runs independently and concurrently.</summary>
-    Parallel
+    Parallel,
+
+    /// <summary>Supersedes earlier invocations immediately, including when scheduling debounced work.</summary>
+    LatestWins
 }
 
 /// <summary>
@@ -28,7 +31,9 @@ public enum ConcurrencyMode
 public abstract class AsyncCommandBase : DelegateCommandBase, IAsyncCommand
 {
     private readonly object _sync = new();
-    private readonly List<CancellationTokenSource> _running = new();
+    private readonly List<Execution> _running = new();
+    private long _latestVersion;
+    private bool _stopping;
     private readonly SemaphoreSlim _queueGate = new(1, 1);
     private int _runningCount;
     private DelegateCommand? _cancelCommand;
@@ -57,16 +62,58 @@ public abstract class AsyncCommandBase : DelegateCommandBase, IAsyncCommand
     public ICommand CancelCommand => _cancelCommand ??= new DelegateCommand(Cancel, () => IsExecuting);
 
     /// <summary>Cancels all running (and queued) executions.</summary>
-    public void Cancel()
+    public virtual void Cancel()
     {
-        CancellationTokenSource[] snapshot;
+        Execution[] snapshot;
         lock (_sync)
-            snapshot = _running.ToArray();
-
-        foreach (var cts in snapshot)
         {
-            try { cts.Cancel(); }
-            catch (ObjectDisposedException) { }
+            _latestVersion++;
+            snapshot = _running.ToArray();
+        }
+        CancelExecutions(snapshot);
+    }
+
+    private static void CancelExecutions(Execution[] executions)
+    {
+        List<Exception>? errors = null;
+        foreach (var execution in executions)
+        {
+            try { execution.Cancel(); }
+            catch (Exception exception) { (errors ??= []).Add(exception); }
+        }
+        if (errors is not null)
+            throw new AggregateException(errors);
+    }
+
+    private protected async Task<long?> ReserveLatestExecutionAsync()
+    {
+        Execution[] previous;
+        long version;
+        lock (_sync)
+        {
+            if (_mode != ConcurrencyMode.LatestWins || _stopping)
+                return null;
+            version = ++_latestVersion;
+            previous = _running.ToArray();
+        }
+
+        try { CancelExecutions(previous); }
+        catch (Exception exception)
+        {
+            if (!await HandleExceptionAsync(exception))
+                throw;
+        }
+        return version;
+    }
+
+    private protected bool TryPublish(CancellationToken token, long? version, Action update)
+    {
+        lock (_sync)
+        {
+            if (_stopping || token.IsCancellationRequested || (version.HasValue && version != _latestVersion))
+                return false;
+            update();
+            return true;
         }
     }
 
@@ -74,7 +121,7 @@ public abstract class AsyncCommandBase : DelegateCommandBase, IAsyncCommand
     /// Applies the concurrency mode to a CanExecute condition.
     /// </summary>
     protected bool CanRunNow(bool condition)
-        => condition && (_mode != ConcurrencyMode.DisableWhileRunning || !IsExecuting);
+        => !IsDisposed && condition && (_mode != ConcurrencyMode.DisableWhileRunning || !IsExecuting);
 
     /// <summary>Implements <see cref="IAsyncCommand.ExecuteAsync"/> for untyped callers.</summary>
     protected abstract Task ExecuteUntypedAsync(object? parameter, CancellationToken cancellationToken);
@@ -86,67 +133,75 @@ public abstract class AsyncCommandBase : DelegateCommandBase, IAsyncCommand
     /// Runs one execution applying mode, delay, timeout, retry, cancellation and error handling.
     /// The synchronous part (up to the first real await) already sets IsExecuting.
     /// </summary>
-    protected async Task RunAsync(
+    protected Task RunAsync(
         Func<Task>? before,
         Func<CancellationToken, Task> execute,
         Func<Task>? after,
         CancellationToken external)
+        => RunTrackedAsync(before, (token, _) => execute(token), after, external);
+
+    private protected async Task RunTrackedAsync(
+        Func<Task>? before,
+        Func<CancellationToken, long?, Task> execute,
+        Func<Task>? after,
+        CancellationToken external,
+        long? latestVersion = null)
     {
+        var mode = _mode;
+        if (external.IsCancellationRequested)
+            return;
+
+        Execution execution;
+        Execution[] previous = [];
         bool first;
-        if (_mode == ConcurrencyMode.DisableWhileRunning)
+        lock (_sync)
         {
-            if (Interlocked.CompareExchange(ref _runningCount, 1, 0) != 0)
+            if (_stopping || (mode == ConcurrencyMode.DisableWhileRunning && _runningCount != 0)
+                || (latestVersion.HasValue && latestVersion != _latestVersion))
                 return;
-            first = true;
-        }
-        else
-        {
+
+            execution = new Execution(external);
+            if (mode == ConcurrencyMode.CancelPrevious || (mode == ConcurrencyMode.LatestWins && !latestVersion.HasValue))
+                previous = _running.ToArray();
+            if (mode == ConcurrencyMode.LatestWins && !latestVersion.HasValue)
+                latestVersion = ++_latestVersion;
+
+            _running.Add(execution);
             first = Interlocked.Increment(ref _runningCount) == 1;
         }
 
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(external);
-        lock (_sync)
-        {
-            if (_mode == ConcurrencyMode.CancelPrevious)
-            {
-                foreach (var previous in _running)
-                {
-                    try { previous.Cancel(); }
-                    catch (ObjectDisposedException) { }
-                }
-            }
-            _running.Add(cts);
-        }
-
-        NotifyRunning(first, true);
-
+        var token = execution.Token;
         bool gateTaken = false;
         try
         {
-            var token = cts.Token;
+            CancelExecutions(previous);
+            NotifyRunning(first, true);
 
-            if (_mode == ConcurrencyMode.Queue)
+            if (mode == ConcurrencyMode.Queue)
             {
                 await _queueGate.WaitAsync(token);
                 gateTaken = true;
             }
 
+            token.ThrowIfCancellationRequested();
             Log("Executing async command");
 
             if (_delay.HasValue)
                 await Task.Delay(_delay.Value, token);
 
+            token.ThrowIfCancellationRequested();
             if (before != null)
                 await before();
 
-            await ExecuteWithPolicyAsync(execute, token);
+            await ExecuteWithPolicyAsync(ct => execute(ct, latestVersion), token);
 
+            token.ThrowIfCancellationRequested();
             if (after != null)
                 await after();
         }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            // cancelled via Cancel(), CancelPrevious, external token or Dispose - expected
+            // Expected cancellation.
         }
         catch (Exception ex)
         {
@@ -155,15 +210,22 @@ public abstract class AsyncCommandBase : DelegateCommandBase, IAsyncCommand
         }
         finally
         {
+            bool last;
+            lock (_sync)
+            {
+                _running.Remove(execution);
+                last = Interlocked.Decrement(ref _runningCount) == 0;
+            }
+            execution.Dispose();
             if (gateTaken)
                 _queueGate.Release();
 
-            lock (_sync)
-                _running.Remove(cts);
-            cts.Dispose();
-
-            bool last = Interlocked.Decrement(ref _runningCount) == 0;
-            NotifyRunning(last, false);
+            try { NotifyRunning(last, false); }
+            catch (Exception exception)
+            {
+                if (!await HandleExceptionAsync(exception))
+                    throw;
+            }
         }
     }
 
@@ -183,12 +245,14 @@ public abstract class AsyncCommandBase : DelegateCommandBase, IAsyncCommand
         int attempt = 0;
         while (true)
         {
+            token.ThrowIfCancellationRequested();
             try
             {
                 await AttemptAsync(execute, token);
                 return;
             }
             catch (Exception ex) when (ex is not OperationCanceledException
+                                       && !token.IsCancellationRequested
                                        && attempt < _retryCount
                                        && (_retryFilter?.Invoke(ex) ?? true))
             {
@@ -213,6 +277,7 @@ public abstract class AsyncCommandBase : DelegateCommandBase, IAsyncCommand
         try
         {
             await execute(timeoutCts.Token);
+            timeoutCts.Token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !token.IsCancellationRequested)
         {
@@ -249,13 +314,70 @@ public abstract class AsyncCommandBase : DelegateCommandBase, IAsyncCommand
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (!disposing)
         {
-            Cancel();
-            _cancelCommand?.Dispose();
+            base.Dispose(disposing);
+            return;
         }
-        base.Dispose(disposing);
+
+        Execution[] snapshot;
+        lock (_sync)
+        {
+            if (_stopping)
+                return;
+            _stopping = true;
+            snapshot = _running.ToArray();
+        }
+
+        try { CancelExecutions(snapshot); }
+        finally
+        {
+            _cancelCommand?.Dispose();
+            base.Dispose(disposing);
+        }
     }
+
+    private sealed class Execution(CancellationToken external) : IDisposable
+    {
+        private readonly CancellationTokenSource _source = CancellationTokenSource.CreateLinkedTokenSource(external);
+        private readonly object _sync = new();
+        private bool _cancelling;
+        private bool _finished;
+
+        public CancellationToken Token => _source.Token;
+
+        public void Cancel()
+        {
+            lock (_sync)
+            {
+                if (_finished || _cancelling || _source.IsCancellationRequested)
+                    return;
+                _cancelling = true;
+            }
+
+            try { _source.Cancel(); }
+            finally
+            {
+                lock (_sync)
+                {
+                    _cancelling = false;
+                    if (_finished)
+                        _source.Dispose();
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_sync)
+            {
+                _finished = true;
+                if (!_cancelling)
+                    _source.Dispose();
+            }
+        }
+    }
+
 }
 
 /// <summary>
@@ -281,7 +403,7 @@ public static class AsyncCommandExtensions
         return command;
     }
 
-    /// <summary>Fails the execution with TimeoutException if it runs longer than the timeout.</summary>
+    /// <summary>Requests cancellation at the deadline and reports TimeoutException once the attempt stops.</summary>
     public static TCommand WithTimeout<TCommand>(this TCommand command, TimeSpan timeout)
         where TCommand : AsyncCommandBase
     {

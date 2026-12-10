@@ -1,0 +1,33 @@
+name: Build, test and verify package
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Test Release
+        run: dotnet test Hermes.Tests/Hermes.Tests.csproj -c Release
+      - name: Build benchmarks
+        run: dotnet build Hermes.Benchmarks/Hermes.Benchmarks.csproj -c Release
+      - name: Pack and compile NuGet consumer
+        shell: pwsh
+        run: |
+          $packages = Join-Path $env:RUNNER_TEMP 'hermes-package'
+          $version = "1.0.0-ci.$env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT"
+          dotnet pack Hermes/Hermes.csproj -c Release -o $packages "-p:PackageVersion=$version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet restore eng/Hermes.PackageSmoke/Hermes.PackageSmoke.csproj --source $packages "-p:HermesPackageVersion=$version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build eng/Hermes.PackageSmoke/Hermes.PackageSmoke.csproj -c Release --no-restore "-p:HermesPackageVersion=$version"

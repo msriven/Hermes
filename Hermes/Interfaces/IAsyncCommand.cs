@@ -11,7 +11,7 @@ public interface IAsyncCommand : ICommand
     /// <summary>Gets a value indicating whether at least one execution is in progress.</summary>
     bool IsExecuting { get; }
 
-    /// <summary>Executes the command and returns a task that completes when execution finishes.</summary>
+    /// <summary>Awaits execution, including scheduling for debounced or throttled commands.</summary>
     Task ExecuteAsync(object? parameter, CancellationToken cancellationToken = default);
 
     /// <summary>Cancels all running executions.</summary>

@@ -1,5 +1,4 @@
-﻿using System.Diagnostics;
-
+﻿
 namespace Hermes;
 
 /*
@@ -21,86 +20,129 @@ internal sealed class Throttler : IDisposable
 {
     private readonly TimeSpan _interval;
     private readonly bool _trailing;
+    private readonly InvocationTimer _timer;
     private readonly SynchronizationContext? _context = SynchronizationContext.Current;
-    private readonly object _lock = new();
+    private TrailingInvocation? _trailingInvocation;
     private long _lastTimestamp;
     private bool _hasRun;
-    private object? _pending;
-    private bool _hasPending;
-    private CancellationTokenSource? _cts;
 
-    public Throttler(TimeSpan interval, bool trailing)
+    public Throttler(TimeSpan interval, bool trailing, TimeProvider? timeProvider = null)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(interval, TimeSpan.Zero);
         _interval = interval;
         _trailing = trailing;
+        _timer = new InvocationTimer(timeProvider ?? TimeProvider.System, OnElapsed);
     }
 
-    public void Invoke(object? parameter, Action<object?> run)
+    public Task<bool> WaitAsync(CancellationToken token = default)
     {
-        bool runNow = false;
-        lock (_lock)
+        lock (_timer.Sync)
         {
-            if (!_hasRun || Stopwatch.GetElapsedTime(_lastTimestamp) >= _interval)
+            if (_timer.IsDisposed || token.IsCancellationRequested)
+                return Task.FromResult(false);
+
+            var remaining = Remaining();
+            _trailingInvocation = null;
+            if (remaining <= TimeSpan.Zero)
             {
-                _hasRun = true;
-                _lastTimestamp = Stopwatch.GetTimestamp();
-                _hasPending = false;
-                _pending = null;
-                runNow = true;
+                _timer.Cancel();
+                OnElapsed();
+                return Task.FromResult(true);
             }
-            else if (_trailing)
+
+            return _trailing ? _timer.Schedule(remaining, token, keepDeadline: true) : Task.FromResult(false);
+        }
+    }
+
+    public void Invoke(object? parameter, Action<object?> execute)
+    {
+        TrailingInvocation? trailing = null;
+        lock (_timer.Sync)
+        {
+            if (_timer.IsDisposed)
+                return;
+
+            var remaining = Remaining();
+            if (remaining <= TimeSpan.Zero)
             {
-                _pending = parameter;
-                if (!_hasPending)
-                {
-                    _hasPending = true;
-                    ScheduleTrailing(run);
-                }
+                _trailingInvocation = null;
+                _timer.Cancel();
+                OnElapsed();
+            }
+            else if (!_trailing)
+            {
+                return;
+            }
+            else if (_trailingInvocation?.Ready.IsCompleted == false)
+            {
+                _trailingInvocation.Parameter = parameter;
+                return;
+            }
+            else
+            {
+                trailing = new TrailingInvocation(_timer.Schedule(remaining, default, keepDeadline: true), parameter);
+                _trailingInvocation = trailing;
             }
         }
 
-        if (runNow)
-            run(parameter);
+        if (trailing is null)
+            execute(parameter);
+        else
+            DispatchTrailing(trailing, execute);
     }
 
-    private void ScheduleTrailing(Action<object?> run)
+    private TimeSpan Remaining()
+        => _hasRun ? _interval - _timer.Time.GetElapsedTime(_lastTimestamp) : TimeSpan.Zero;
+
+    private async void DispatchTrailing(TrailingInvocation invocation, Action<object?> execute)
     {
-        var remaining = _interval - Stopwatch.GetElapsedTime(_lastTimestamp);
-        if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
+        if (!await invocation.Ready.ConfigureAwait(false))
+            return;
 
-        var cts = new CancellationTokenSource();
-        _cts = cts;
-
-        _ = Task.Delay(remaining, cts.Token).ContinueWith(t =>
+        object? parameter;
+        lock (_timer.Sync)
         {
-            if (t.IsCanceled) return;
+            if (_timer.IsDisposed)
+                return;
+            if (ReferenceEquals(_trailingInvocation, invocation))
+                _trailingInvocation = null;
+            parameter = invocation.Parameter;
+        }
 
-            object? parameter;
-            lock (_lock)
-            {
-                if (!_hasPending) return;
-                parameter = _pending;
-                _pending = null;
-                _hasPending = false;
-                _lastTimestamp = Stopwatch.GetTimestamp();
-            }
+        if (_context is null)
+            execute(parameter);
+        else
+            _context.Post(_ => execute(parameter), null);
+    }
 
-            if (_context != null)
-                _context.Post(_ => run(parameter), null);
-            else
-                run(parameter);
-        }, TaskScheduler.Default);
+    private void OnElapsed()
+    {
+        _hasRun = true;
+        _lastTimestamp = _timer.Time.GetTimestamp();
+    }
+
+    public void Cancel()
+    {
+        lock (_timer.Sync)
+        {
+            _trailingInvocation = null;
+            _timer.Cancel();
+        }
     }
 
     public void Dispose()
     {
-        lock (_lock)
+        lock (_timer.Sync)
         {
-            _hasPending = false;
-            _pending = null;
-            _cts?.Cancel();
-            _cts = null;
+            _trailingInvocation = null;
+            _timer.Dispose();
         }
+    }
+
+    private sealed class TrailingInvocation(Task<bool> ready, object? parameter)
+    {
+        public Task<bool> Ready { get; } = ready;
+        public object? Parameter { get; set; } = parameter;
     }
 }
 
@@ -112,6 +154,7 @@ internal sealed class Throttler : IDisposable
 public class ThrottledDelegateCommand : DelegateCommand
 {
     private readonly Throttler _throttler;
+    private Action<object?>? _invoke;
 
     public ThrottledDelegateCommand(Action executeMethod, TimeSpan throttleInterval, bool executeTrailing = false)
         : base(executeMethod)
@@ -126,7 +169,13 @@ public class ThrottledDelegateCommand : DelegateCommand
     }
 
     protected override void Execute(object? parameter)
-        => _throttler.Invoke(parameter, p => base.Execute(p));
+        => _throttler.Invoke(parameter, _invoke ??= ExecuteThrottled);
+
+    private void ExecuteThrottled(object? parameter)
+    {
+        if (!IsDisposed)
+            base.Execute(parameter);
+    }
 
     protected override void Dispose(bool disposing)
     {
@@ -142,6 +191,7 @@ public class ThrottledDelegateCommand : DelegateCommand
 public class ThrottledDelegateCommand<T> : DelegateCommand<T>
 {
     private readonly Throttler _throttler;
+    private Action<object?>? _invoke;
 
     public ThrottledDelegateCommand(Action<T> executeMethod, TimeSpan throttleInterval, bool executeTrailing = false)
         : base(executeMethod)
@@ -156,7 +206,13 @@ public class ThrottledDelegateCommand<T> : DelegateCommand<T>
     }
 
     protected override void Execute(object? parameter)
-        => _throttler.Invoke(parameter, p => base.Execute(p));
+        => _throttler.Invoke(parameter, _invoke ??= ExecuteThrottled);
+
+    private void ExecuteThrottled(object? parameter)
+    {
+        if (!IsDisposed)
+            base.Execute(parameter);
+    }
 
     protected override void Dispose(bool disposing)
     {

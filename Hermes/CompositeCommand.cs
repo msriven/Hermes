@@ -89,14 +89,7 @@ public class CompositeCommand : DelegateCommandBase
     }
 
     protected override bool CanExecute(object? parameter)
-    {
-        var snapshot = _commands.Snapshot();
-        if (snapshot.Count == 0) return false;
-
-        return _mode == CanExecuteMode.All
-            ? snapshot.All(c => c.CanExecute(parameter))
-            : snapshot.Any(c => c.CanExecute(parameter));
-    }
+        => _commands.CanExecute(parameter, requireAll: _mode == CanExecuteMode.All);
 
     protected override void Dispose(bool disposing)
     {

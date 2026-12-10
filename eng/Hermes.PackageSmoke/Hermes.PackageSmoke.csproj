@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <HermesPackageVersion Condition="'$(HermesPackageVersion)' == ''">1.0.0-ci</HermesPackageVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Hermes.Commands" Version="$(HermesPackageVersion)" />
+  </ItemGroup>
+</Project>

@@ -17,14 +17,18 @@ namespace Hermes.Behaviors;
              hermes:EventBinding.Key="Enter"
              hermes:EventBinding.Command="{Binding SubmitCommand}" />
 
-    // Sender / EventArgs / converted EventArgs as the command parameter
+    // Sender / EventArgs / converted EventArgs / whole context as the command parameter
     <Button hermes:EventBinding.EventName="Click" hermes:EventBinding.PassSender="True" hermes:EventBinding.Command="{Binding ClickedCommand}" />
     <ListView hermes:EventBinding.EventName="SelectionChanged" hermes:EventBinding.PassEventArgs="True" hermes:EventBinding.Command="{Binding SelectionCommand}" />
     <ListView hermes:EventBinding.EventName="MouseDoubleClick"
               hermes:EventBinding.EventArgsConverter="{StaticResource MouseArgsToItem}"
               hermes:EventBinding.Command="{Binding OpenCommand}" />
+    <ListView hermes:EventBinding.EventName="MouseDoubleClick"
+              hermes:EventBinding.PassContext="True"                    <!-- parameter = EventContext(Sender, EventArgs, Parameter) -->
+              hermes:EventBinding.CommandParameter="{Binding SelectedItem}"
+              hermes:EventBinding.Command="{Binding OpenCommand}" />
 
-    // Custom filter: class implements IEventFilter
+    // Custom filter: class implements IEventFilter (or use DelegateEventFilter from code)
     <Grid hermes:EventBinding.EventName="MouseDown" hermes:EventBinding.Filter="{StaticResource RightButtonOnly}" ... />
 
     // Routed event by name (when there is no CLR wrapper), "Owner.Name" disambiguates; HandledEventsToo for handled events
@@ -43,10 +47,29 @@ public interface IEventFilter
 }
 
 /// <summary>
+/// <see cref="IEventFilter"/> built from a delegate (for code-behind / view-model creation).
+/// </summary>
+public sealed class DelegateEventFilter : IEventFilter
+{
+    private readonly Func<object?, EventArgs, bool> _predicate;
+
+    public DelegateEventFilter(Func<object?, EventArgs, bool> predicate)
+        => _predicate = predicate ?? throw new ArgumentNullException(nameof(predicate));
+
+    public bool ShouldExecute(object? sender, EventArgs args) => _predicate(sender, args);
+}
+
+/// <summary>
+/// Command parameter passed when <see cref="EventBinding.PassContextProperty"/> is true:
+/// the event sender, its arguments and the value of <c>EventBinding.CommandParameter</c>.
+/// </summary>
+public sealed record EventContext(object? Sender, EventArgs EventArgs, object? Parameter);
+
+/// <summary>
 /// Attached behavior that binds a CLR event (or a routed event by name) to an ICommand.
 /// No external dependencies. Command, CommandParameter and options are read at event time,
 /// so they can change (or be bound later) without re-subscribing.
-/// Parameter priority: EventArgsConverter > PassEventArgs > PassSender > CommandParameter.
+/// Parameter priority: EventArgsConverter > PassContext > PassEventArgs > PassSender > CommandParameter.
 /// </summary>
 public static class EventBinding
 {
@@ -70,6 +93,10 @@ public static class EventBinding
 
     public static readonly DependencyProperty PassSenderProperty =
         DependencyProperty.RegisterAttached("PassSender", typeof(bool), typeof(EventBinding),
+            new PropertyMetadata(false));
+
+    public static readonly DependencyProperty PassContextProperty =
+        DependencyProperty.RegisterAttached("PassContext", typeof(bool), typeof(EventBinding),
             new PropertyMetadata(false));
 
     public static readonly DependencyProperty EventArgsConverterProperty =
@@ -117,6 +144,9 @@ public static class EventBinding
 
     public static bool GetPassSender(DependencyObject obj) => (bool)obj.GetValue(PassSenderProperty);
     public static void SetPassSender(DependencyObject obj, bool value) => obj.SetValue(PassSenderProperty, value);
+
+    public static bool GetPassContext(DependencyObject obj) => (bool)obj.GetValue(PassContextProperty);
+    public static void SetPassContext(DependencyObject obj, bool value) => obj.SetValue(PassContextProperty, value);
 
     public static IValueConverter? GetEventArgsConverter(DependencyObject obj) => (IValueConverter?)obj.GetValue(EventArgsConverterProperty);
     public static void SetEventArgsConverter(DependencyObject obj, IValueConverter? value) => obj.SetValue(EventArgsConverterProperty, value);
@@ -245,15 +275,18 @@ public static class EventBinding
 
             if (!PassesFilters(sender, args)) return;
 
-            var parameter = GetCommandParameter(_element);
+            var commandParameter = GetCommandParameter(_element);
+            object? parameter = commandParameter;
             var converter = GetEventArgsConverter(_element);
 
             if (converter != null)
-                parameter = converter.Convert(args, typeof(object), parameter, CultureInfo.CurrentCulture)!;
+                parameter = converter.Convert(args, typeof(object), commandParameter, CultureInfo.CurrentCulture);
+            else if (GetPassContext(_element))
+                parameter = new EventContext(sender, args, commandParameter);
             else if (GetPassEventArgs(_element))
                 parameter = args;
             else if (GetPassSender(_element))
-                parameter = sender!;
+                parameter = sender;
 
             if (!command.CanExecute(parameter)) return;
 
