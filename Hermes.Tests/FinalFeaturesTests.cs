@@ -12,6 +12,52 @@ namespace Hermes.Tests;
 public class ProgressCommandTests
 {
     [Fact]
+    public async Task ProgressIsDeliveredInOrderWhenContextDispatchesPostsInReverse()
+    {
+        var context = new ReversePostContext();
+        var previousContext = SynchronizationContext.Current;
+        var received = new List<int>();
+        using var command = new AsyncProgressCommand<int>((progress, _) =>
+        {
+            progress.Report(10);
+            progress.Report(50);
+            return Task.CompletedTask;
+        }).UseCommandManager(false);
+        command.ProgressChanged += (_, value) => received.Add(value);
+
+        Task execution;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(context);
+            execution = command.ExecuteAsync();
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+        }
+
+        await execution;
+        Assert.Empty(received);
+        context.DispatchAll();
+
+        Assert.Equal(new[] { 10, 50 }, received);
+        Assert.Equal(50, command.Progress);
+    }
+
+    private sealed class ReversePostContext : SynchronizationContext
+    {
+        private readonly Stack<(SendOrPostCallback Callback, object? State)> _posts = new();
+
+        public override void Post(SendOrPostCallback callback, object? state) => _posts.Push((callback, state));
+
+        public void DispatchAll()
+        {
+            while (_posts.TryPop(out var post))
+                post.Callback(post.State);
+        }
+    }
+
+    [Fact]
     public async Task ReportsProgress_UpdatesPropertyAndRaisesEvent()
     {
         var received = new List<int>();
